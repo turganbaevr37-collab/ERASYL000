@@ -1,0 +1,1273 @@
+<!DOCTYPE html>
+<html lang="ru">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+    <title>Одни из нас — WebAR Диорама</title>
+    <script src="https://cdn.tailwindcss.com"></script>
+    <!-- Загрузчик Three.js и OrbitControls с автоматическим fallback между jsdelivr и unpkg -->
+    <script>
+        (function () {
+            const cdnBases = [
+                'https://cdn.jsdelivr.net/npm/three@0.128.0',
+                'https://unpkg.com/three@0.128.0'
+            ];
+
+            function loadScript(src) {
+                return new Promise((resolve, reject) => {
+                    const s = document.createElement('script');
+                    s.src = src;
+                    s.async = false;
+                    s.onload = () => resolve(src);
+                    s.onerror = () => reject(new Error('Failed to load ' + src));
+                    document.head.appendChild(s);
+                });
+            }
+
+            async function loadFromAvailableCdn(relPath) {
+                for (let i = 0; i < cdnBases.length; i++) {
+                    try {
+                        return await loadScript(cdnBases[i] + relPath);
+                    } catch (err) {
+                        console.warn(err.message);
+                    }
+                }
+                throw new Error('Не удалось загрузить ' + relPath + ' ни с одного CDN');
+            }
+
+            window.__threeReadyPromise = (async () => {
+                await loadFromAvailableCdn('/build/three.min.js');
+                await loadFromAvailableCdn('/examples/js/controls/OrbitControls.js');
+                return true;
+            })();
+        })();
+    </script>
+    <style>
+        body, html {
+            margin: 0;
+            padding: 0;
+            width: 100%;
+            height: 100%;
+            overflow: hidden;
+            background-color: #0b0d0b;
+            font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+            user-select: none;
+            -webkit-tap-highlight-color: transparent;
+        }
+
+        .font-tlou {
+            font-family: Impact, Haettenschweiler, "Arial Narrow Bold", system-ui, sans-serif;
+            letter-spacing: 0.12em;
+        }
+
+        /* Видеопоток для AR-режима через камеру */
+        #ar-camera-feed {
+            position: fixed;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            object-fit: cover;
+            z-index: 0;
+            display: none;
+        }
+
+        #canvas-container {
+            position: fixed;
+            top: 0;
+            left: 0;
+            width: 100%;
+            height: 100%;
+            z-index: 1;
+        }
+
+        /* Эффект виньетки */
+        .film-vignette {
+            position: fixed;
+            inset: 0;
+            pointer-events: none;
+            z-index: 2;
+            background: radial-gradient(circle at center, transparent 45%, rgba(5, 7, 6, 0.85) 100%);
+            transition: opacity 0.6s ease;
+        }
+
+        /* Эффект Режима слуха (Listen Mode) */
+        body.listen-mode-active #canvas-container {
+            filter: grayscale(100%) contrast(165%) brightness(85%);
+            transition: filter 0.45s ease;
+        }
+        body:not(.listen-mode-active) #canvas-container {
+            filter: grayscale(0%) contrast(105%) brightness(100%);
+            transition: filter 0.6s ease;
+        }
+
+        .hud-panel {
+            background: rgba(14, 18, 15, 0.74);
+            backdrop-filter: blur(10px);
+            -webkit-backdrop-filter: blur(10px);
+            border: 1px solid rgba(163, 177, 138, 0.24);
+            box-shadow: 0 8px 32px rgba(0, 0, 0, 0.65);
+        }
+
+        .hud-btn {
+            transition: all 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+            border: 1px solid rgba(255, 255, 255, 0.14);
+        }
+        .hud-btn:active {
+            transform: scale(0.95);
+        }
+        .hud-btn.active {
+            background: rgba(212, 163, 89, 0.25);
+            border-color: #e9c46a;
+            color: #fefae0;
+            box-shadow: 0 0 18px rgba(233, 196, 106, 0.35);
+        }
+        .hud-btn.listen-active {
+            background: rgba(255, 255, 255, 0.22);
+            border-color: #ffffff;
+            color: #ffffff;
+            box-shadow: 0 0 22px rgba(255, 255, 255, 0.45);
+        }
+
+        @keyframes pulseGlow {
+            0%, 100% { opacity: 0.75; }
+            50% { opacity: 1; }
+        }
+        .firefly-pulse {
+            animation: pulseGlow 3s infinite ease-in-out;
+        }
+    </style>
+</head>
+<body class="text-stone-200">
+
+    <!-- Фоновый видеопоток для AR-режима камеры -->
+    <video id="ar-camera-feed" autoplay playsinline muted></video>
+
+    <!-- Контейнер Three.js -->
+    <div id="canvas-container"></div>
+
+    <!-- Экран ошибки / потери WebGL или отсутствия сети -->
+    <div id="error-overlay" class="fixed inset-0 z-50 hidden items-center justify-center p-4 bg-stone-950/90 backdrop-blur-md">
+        <div class="hud-panel max-w-md w-full rounded-2xl p-6 text-center border-red-500/40">
+            <h2 class="font-tlou text-xl uppercase text-amber-300 mb-2">Ошибка запуска 3D / WebGL</h2>
+            <p id="error-details" class="text-xs sm:text-sm text-stone-300 leading-relaxed mb-5">
+                Не удалось инициализировать графический контекст или загрузить библиотеки.
+            </p>
+            <button type="button" id="btn-retry-init" class="hud-btn bg-amber-600/30 hover:bg-amber-600/45 text-amber-100 px-5 py-2.5 rounded-xl text-xs sm:text-sm font-semibold">
+                Повторить запуск
+            </button>
+        </div>
+    </div>
+
+    <!-- Атмосферная виньетка -->
+    <div class="film-vignette" id="vignette"></div>
+
+    <!-- Всплывающее системное уведомление -->
+    <div id="toast-box" class="fixed top-20 left-1/2 -translate-x-1/2 z-40 pointer-events-none opacity-0 transition-opacity duration-300 max-w-[92vw]">
+        <div class="hud-panel px-4 sm:px-5 py-2.5 rounded-full text-xs sm:text-sm text-amber-200 font-medium tracking-wide border-amber-500/40 text-center">
+            <span id="toast-message">Сообщение</span>
+        </div>
+    </div>
+
+    <!-- Верхний HUD: Заголовок и статус -->
+    <header class="fixed top-0 left-0 right-0 z-10 p-3.5 sm:p-6 flex justify-between items-start gap-2 pointer-events-none">
+        <div class="pointer-events-auto">
+            <div class="flex items-center gap-2 sm:gap-2.5">
+                <!-- Мини-логотип Светлячков (SVG) -->
+                <svg class="w-6 h-6 sm:w-7 sm:h-7 text-amber-400 firefly-pulse shrink-0" viewBox="0 0 64 64" fill="currentColor">
+                    <path d="M32 6 L37 22 L56 14 L42 30 L58 40 L39 38 L32 58 L25 38 L6 40 L22 30 L8 14 L27 22 Z"/>
+                </svg>
+                <h1 class="font-tlou text-lg sm:text-3xl font-bold uppercase tracking-widest text-stone-100 drop-shadow">
+                    ОДНИ ИЗ НАС
+                </h1>
+            </div>
+            <p class="text-[10px] sm:text-xs text-stone-400 tracking-wider uppercase mt-0.5">
+                AR-Диорама • Карантинная зона • Кордицепс
+            </p>
+        </div>
+
+        <!-- Индикатор режима -->
+        <div class="hud-panel px-3 py-1.5 rounded-xl flex items-center gap-2 pointer-events-auto shrink-0">
+            <span id="status-dot" class="w-2 h-2 rounded-full bg-emerald-400 animate-pulse"></span>
+            <span id="status-text" class="text-[11px] sm:text-xs font-medium text-stone-300">3D Студия</span>
+        </div>
+    </header>
+
+    <!-- Подсказка управления по центру снизу над панелью -->
+    <div id="hint-banner" class="fixed bottom-28 sm:bottom-24 left-1/2 -translate-x-1/2 z-10 pointer-events-none text-center w-full px-4">
+        <span class="inline-block bg-black/55 backdrop-blur-sm text-stone-300 text-[11px] sm:text-xs px-3.5 py-1 rounded-full border border-white/10">
+            Вращайте одним пальцем / мышью • Масштаб двумя пальцами • Нажмите на жетон Светлячков
+        </span>
+    </div>
+
+    <!-- Нижняя панель управления AR / Анимациями -->
+    <footer class="fixed bottom-0 left-0 right-0 z-10 p-2.5 sm:p-5 flex justify-center pointer-events-none">
+        <div class="hud-panel rounded-2xl p-2 sm:p-2.5 flex flex-wrap justify-center items-center gap-1.5 sm:gap-2.5 pointer-events-auto max-w-full">
+
+            <!-- Кнопка AR Камеры -->
+            <button type="button" id="btn-ar" class="hud-btn bg-stone-800/80 hover:bg-stone-700/80 text-stone-200 px-3 py-2 sm:px-3.5 sm:py-2.5 rounded-xl flex items-center gap-1.5 sm:gap-2 text-xs sm:text-sm font-semibold">
+                <svg class="w-4 h-4 text-amber-400 shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+                    <path stroke-linecap="round" stroke-linejoin="round" d="M3 9a2 2 0 012-2h.93a2 2 0 001.664-.89l.812-1.22A2 2 0 0110.07 4h3.86a2 2 0 011.664.89l.812 1.22A2 2 0 0018.07 7H19a2 2 0 012 2v9a2 2 0 01-2 2H5a2 2 0 01-2-2V9z"/>
+                    <circle cx="12" cy="13" r="3"/>
+                </svg>
+                <span id="btn-ar-label">AR Камера</span>
+            </button>
+
+            <!-- Кнопка Режима Слуха (Listen Mode) -->
+            <button type="button" id="btn-listen" class="hud-btn bg-stone-800/80 hover:bg-stone-700/80 text-stone-200 px-3 py-2 sm:px-3.5 sm:py-2.5 rounded-xl flex items-center gap-1.5 sm:gap-2 text-xs sm:text-sm font-semibold">
+                <svg class="w-4 h-4 shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+                    <path stroke-linecap="round" stroke-linejoin="round" d="M15.536 8.464a5 5 0 010 7.072m2.828-9.9a9 9 0 010 12.728M5.586 15H4a1 1 0 01-1-1v-4a1 1 0 011-1h1.586l4.707-4.707C10.923 3.663 12 4.109 12 5v14c0 .891-1.077 1.337-1.707.707L5.586 15z"/>
+                </svg>
+                <span>Режим слуха</span>
+            </button>
+
+            <!-- Кнопка Фонарика -->
+            <button type="button" id="btn-flashlight" class="hud-btn active bg-stone-800/80 hover:bg-stone-700/80 text-stone-200 px-3 py-2 sm:px-3.5 sm:py-2.5 rounded-xl flex items-center gap-1.5 sm:gap-2 text-xs sm:text-sm font-semibold">
+                <svg class="w-4 h-4 text-amber-300 shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+                    <path stroke-linecap="round" stroke-linejoin="round" d="M9.663 17h4.673M12 3v1m6.364 1.636l-.707.707M21 12h-1M4 12H3m3.343-5.657l-.707-.707m2.828 9.9a5 5 0 117.072 0l-.548.547A3.374 3.374 0 0014 18.469V19a2 2 0 11-4 0v-.531c0-.895-.356-1.754-.988-2.386l-.548-.547z"/>
+                </svg>
+                <span>Фонарик</span>
+            </button>
+
+            <!-- Кнопка Выброс спор -->
+            <button type="button" id="btn-spores" class="hud-btn bg-stone-800/80 hover:bg-stone-700/80 text-stone-200 px-3 py-2 sm:px-3.5 sm:py-2.5 rounded-xl flex items-center gap-1.5 sm:gap-2 text-xs sm:text-sm font-semibold">
+                <svg class="w-4 h-4 text-lime-400 shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+                    <path stroke-linecap="round" stroke-linejoin="round" d="M5 3v4M3 5h4M6 17v4m-2-2h4m5-16l2.286 6.857L21 12l-5.714 2.143L13 21l-2.286-6.857L5 12l5.714-2.143L13 3z"/>
+                </svg>
+                <span id="btn-spores-label">Буря спор</span>
+            </button>
+
+            <!-- Кнопка Сброса камеры -->
+            <button type="button" id="btn-reset-cam" class="hud-btn bg-stone-800/80 hover:bg-stone-700/80 text-stone-200 px-3 py-2 sm:px-3.5 sm:py-2.5 rounded-xl flex items-center gap-1.5 text-xs sm:text-sm font-semibold" title="Сбросить ракурс камеры">
+                <svg class="w-4 h-4 text-stone-300 shrink-0" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+                    <path stroke-linecap="round" stroke-linejoin="round" d="M4 4v5h.582m15.356 2A8.001 8.001 0 004.582 9m0 0H9m11 11v-5h-.581m0 0a8.003 8.003 0 01-15.357-2m15.357 2H15"/>
+                </svg>
+                <span>Сброс обзора</span>
+            </button>
+
+            <!-- Кнопка Звук -->
+            <button type="button" id="btn-audio" class="hud-btn bg-stone-800/80 hover:bg-stone-700/80 text-stone-200 p-2 sm:p-2.5 rounded-xl flex items-center justify-center" title="Звук окружения" aria-label="Звук окружения">
+                <svg id="icon-audio-off" class="w-4 h-4 text-stone-400" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+                    <path stroke-linecap="round" stroke-linejoin="round" d="M5.586 15H4a1 1 0 01-1-1v-4a1 1 0 011-1h1.586l4.707-4.707C10.923 3.663 12 4.109 12 5v14c0 .891-1.077 1.337-1.707.707L5.586 15z"/>
+                    <path stroke-linecap="round" stroke-linejoin="round" d="M17 14l2-2m0 0l2-2m-2 2l-2-2m2 2l2 2"/>
+                </svg>
+                <svg id="icon-audio-on" class="w-4 h-4 text-amber-400 hidden" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
+                    <path stroke-linecap="round" stroke-linejoin="round" d="M15.536 8.464a5 5 0 010 7.072m2.828-9.9a9 9 0 010 12.728M5.586 15H4a1 1 0 01-1-1v-4a1 1 0 011-1h1.586l4.707-4.707C10.923 3.663 12 4.109 12 5v14c0 .891-1.077 1.337-1.707.707L5.586 15z"/>
+                </svg>
+            </button>
+
+        </div>
+    </footer>
+
+    <script>
+        /**
+         * Глобальное состояние приложения
+         */
+        const state = {
+            listenMode: false,
+            flashlightOn: true,
+            sporeStorm: false,
+            arCameraActive: false,
+            audioEnabled: false,
+            pendantSpinBoost: 0,
+            sonarWaveRadius: 0,
+            sonarActive: false,
+            contextLost: false,
+            animFrameId: null
+        };
+
+        const DEFAULT_CAMERA_POS = { x: 2.4, y: 2.0, z: 3.3 };
+        const DEFAULT_TARGET_POS = { x: 0, y: 0.75, z: 0 };
+
+        let scene, camera, renderer, controls, clock;
+        let dioramaGroup, pendantGroup, guitarGroup, flashlight, flashlightTarget;
+        let cordycepsCaps = [];
+        let grassBlades = [];
+        let sporeSystem, sporeVelocities;
+        let sonarRingMesh;
+        let raycaster, pointer;
+        let arStream = null;
+        let interactionBound = false;
+
+        // Встроенный Web Audio API синтезатор (без внешних зависимостей, работает в офлайне и на Vercel)
+        let audioCtx = null;
+        let droneOsc1 = null;
+        let droneOsc2 = null;
+        let droneGain = null;
+
+        /**
+         * Вспомогательная функция уведомлений
+         */
+        let toastTimeout;
+        function showToast(msg) {
+            const box = document.getElementById('toast-box');
+            const text = document.getElementById('toast-message');
+            text.textContent = msg;
+            box.style.opacity = '1';
+            clearTimeout(toastTimeout);
+            toastTimeout = setTimeout(() => {
+                box.style.opacity = '0';
+            }, 3400);
+        }
+
+        function showErrorOverlay(message) {
+            const overlay = document.getElementById('error-overlay');
+            const details = document.getElementById('error-details');
+            details.textContent = message;
+            overlay.classList.remove('hidden');
+            overlay.classList.add('flex');
+        }
+
+        function hideErrorOverlay() {
+            const overlay = document.getElementById('error-overlay');
+            overlay.classList.add('hidden');
+            overlay.classList.remove('flex');
+        }
+
+        /**
+         * Проверка поддержки WebGL (webgl2 / webgl)
+         */
+        function checkWebGLSupport() {
+            try {
+                const testCanvas = document.createElement('canvas');
+                return Boolean(
+                    window.WebGLRenderingContext &&
+                    (testCanvas.getContext('webgl2') || testCanvas.getContext('webgl') || testCanvas.getContext('experimental-webgl'))
+                );
+            } catch (e) {
+                return false;
+            }
+        }
+
+        /**
+         * Генерация процедурных текстур через HTML5 Canvas
+         */
+        function createConcreteMossTexture() {
+            const canvas = document.createElement('canvas');
+            canvas.width = 512;
+            canvas.height = 512;
+            const ctx = canvas.getContext('2d');
+
+            ctx.fillStyle = '#4a4e48';
+            ctx.fillRect(0, 0, 512, 512);
+
+            for (let i = 0; i < 12000; i++) {
+                const x = Math.random() * 512;
+                const y = Math.random() * 512;
+                const shade = Math.floor(55 + Math.random() * 45);
+                ctx.fillStyle = `rgba(${shade}, ${shade + 3}, ${shade - 2}, 0.35)`;
+                ctx.fillRect(x, y, 2, 2);
+            }
+
+            for (let i = 0; i < 45; i++) {
+                const x = Math.random() * 512;
+                const y = Math.random() * 512;
+                const r = 15 + Math.random() * 55;
+                const grad = ctx.createRadialGradient(x, y, 2, x, y, r);
+                grad.addColorStop(0, 'rgba(54, 82, 38, 0.75)');
+                grad.addColorStop(0.6, 'rgba(68, 94, 42, 0.4)');
+                grad.addColorStop(1, 'rgba(54, 82, 38, 0)');
+                ctx.fillStyle = grad;
+                ctx.beginPath();
+                ctx.arc(x, y, r, 0, Math.PI * 2);
+                ctx.fill();
+            }
+
+            ctx.strokeStyle = 'rgba(20, 24, 20, 0.75)';
+            ctx.lineWidth = 2;
+            for (let c = 0; c < 6; c++) {
+                ctx.beginPath();
+                let cx = Math.random() * 512;
+                let cy = Math.random() * 512;
+                ctx.moveTo(cx, cy);
+                for (let s = 0; s < 8; s++) {
+                    cx += (Math.random() - 0.5) * 60;
+                    cy += (Math.random() - 0.5) * 60;
+                    ctx.lineTo(cx, cy);
+                }
+                ctx.stroke();
+            }
+
+            const tex = new THREE.CanvasTexture(canvas);
+            tex.wrapS = THREE.RepeatWrapping;
+            tex.wrapT = THREE.RepeatWrapping;
+            return tex;
+        }
+
+        function createFireflyWallTexture() {
+            const canvas = document.createElement('canvas');
+            canvas.width = 512;
+            canvas.height = 512;
+            const ctx = canvas.getContext('2d');
+
+            ctx.fillStyle = '#3d3c38';
+            ctx.fillRect(0, 0, 512, 512);
+
+            const rows = 12;
+            const cols = 6;
+            const rowH = 512 / rows;
+            const colW = 512 / cols;
+            for (let r = 0; r < rows; r++) {
+                const offset = (r % 2) * (colW * 0.5);
+                for (let c = -1; c <= cols; c++) {
+                    const shade = 48 + Math.floor(Math.random() * 22);
+                    ctx.fillStyle = `rgb(${shade + 6}, ${shade}, ${shade - 4})`;
+                    ctx.fillRect(c * colW + offset + 2, r * rowH + 2, colW - 4, rowH - 4);
+                }
+            }
+
+            ctx.save();
+            ctx.translate(256, 225);
+            ctx.fillStyle = 'rgba(225, 198, 95, 0.85)';
+            ctx.shadowColor = 'rgba(225, 198, 95, 0.55)';
+            ctx.shadowBlur = 12;
+
+            // Символ Светлячков
+            ctx.beginPath();
+            ctx.moveTo(0, -82);
+            ctx.lineTo(18, -24);
+            ctx.lineTo(82, -52);
+            ctx.lineTo(34, 0);
+            ctx.lineTo(86, 34);
+            ctx.lineTo(22, 26);
+            ctx.lineTo(0, 90);
+            ctx.lineTo(-22, 26);
+            ctx.lineTo(-86, 34);
+            ctx.lineTo(-34, 0);
+            ctx.lineTo(-82, -52);
+            ctx.lineTo(-18, -24);
+            ctx.closePath();
+            ctx.fill();
+
+            ctx.font = 'bold 34px Impact, Haettenschweiler, Arial Narrow Bold, sans-serif';
+            ctx.textAlign = 'center';
+            ctx.fillStyle = 'rgba(238, 228, 198, 0.84)';
+            ctx.fillText('LOOK FOR THE LIGHT', 0, 142);
+            ctx.restore();
+
+            const mossGrad = ctx.createLinearGradient(0, 360, 0, 512);
+            mossGrad.addColorStop(0, 'rgba(48, 74, 34, 0)');
+            mossGrad.addColorStop(1, 'rgba(42, 68, 28, 0.92)');
+            ctx.fillStyle = mossGrad;
+            ctx.fillRect(0, 360, 512, 152);
+
+            return new THREE.CanvasTexture(canvas);
+        }
+
+        function createWoodTexture() {
+            const canvas = document.createElement('canvas');
+            canvas.width = 256;
+            canvas.height = 256;
+            const ctx = canvas.getContext('2d');
+            ctx.fillStyle = '#6b3e22';
+            ctx.fillRect(0, 0, 256, 256);
+
+            for (let y = 0; y < 256; y += 2) {
+                const wave = Math.sin(y * 0.08) * 10;
+                ctx.fillStyle = (y % 4 === 0) ? 'rgba(42, 22, 10, 0.25)' : 'rgba(135, 82, 45, 0.2)';
+                ctx.fillRect(0, y + wave * 0.1, 256, 2);
+            }
+            return new THREE.CanvasTexture(canvas);
+        }
+
+        function createMedallionTexture() {
+            const canvas = document.createElement('canvas');
+            canvas.width = 256;
+            canvas.height = 256;
+            const ctx = canvas.getContext('2d');
+
+            ctx.fillStyle = '#c9a227';
+            ctx.fillRect(0, 0, 256, 256);
+
+            ctx.strokeStyle = '#6e530b';
+            ctx.lineWidth = 10;
+            ctx.beginPath();
+            ctx.arc(128, 128, 110, 0, Math.PI * 2);
+            ctx.stroke();
+
+            // Звезда/огонь в центре медальона
+            ctx.save();
+            ctx.translate(128, 114);
+            ctx.fillStyle = '#4a3505';
+            ctx.beginPath();
+            for (let i = 0; i < 10; i++) {
+                const r = i % 2 === 0 ? 48 : 18;
+                const a = (i * Math.PI) / 5 - Math.PI / 2;
+                const x = Math.cos(a) * r;
+                const y = Math.sin(a) * r;
+                if (i === 0) ctx.moveTo(x, y);
+                else ctx.lineTo(x, y);
+            }
+            ctx.closePath();
+            ctx.fill();
+            ctx.restore();
+
+            ctx.font = 'bold 20px system-ui, sans-serif';
+            ctx.textAlign = 'center';
+            ctx.fillStyle = '#3d2b04';
+            ctx.fillText('FIREFLIES', 128, 194);
+
+            return new THREE.CanvasTexture(canvas);
+        }
+
+        function createSporeTexture() {
+            const canvas = document.createElement('canvas');
+            canvas.width = 64;
+            canvas.height = 64;
+            const ctx = canvas.getContext('2d');
+            const grad = ctx.createRadialGradient(32, 32, 2, 32, 32, 30);
+            grad.addColorStop(0, 'rgba(245, 255, 190, 1)');
+            grad.addColorStop(0.4, 'rgba(195, 225, 115, 0.6)');
+            grad.addColorStop(1, 'rgba(140, 180, 70, 0)');
+            ctx.fillStyle = grad;
+            ctx.fillRect(0, 0, 64, 64);
+            return new THREE.CanvasTexture(canvas);
+        }
+
+        /**
+         * Инициализация 3D-сцены и объектов диорамы
+         */
+        async function init() {
+            hideErrorOverlay();
+
+            if (!checkWebGLSupport()) {
+                showErrorOverlay('Ваш браузер или устройство не поддерживают WebGL. Откройте страницу в современном браузере с включённым аппаратным ускорением.');
+                return;
+            }
+
+            try {
+                if (window.__threeReadyPromise) {
+                    await window.__threeReadyPromise;
+                }
+                if (!window.THREE || !THREE.OrbitControls) {
+                    throw new Error('Библиотека Three.js не загружена');
+                }
+
+                const container = document.getElementById('canvas-container');
+                container.innerHTML = '';
+
+                clock = new THREE.Clock();
+                scene = new THREE.Scene();
+                scene.fog = new THREE.FogExp2(0x0d120e, 0.085);
+
+                camera = new THREE.PerspectiveCamera(48, window.innerWidth / window.innerHeight, 0.1, 100);
+                camera.position.set(DEFAULT_CAMERA_POS.x, DEFAULT_CAMERA_POS.y, DEFAULT_CAMERA_POS.z);
+
+                renderer = new THREE.WebGLRenderer({
+                    antialias: true,
+                    alpha: true,
+                    powerPreference: 'high-performance'
+                });
+                renderer.setSize(window.innerWidth, window.innerHeight);
+                renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+                renderer.shadowMap.enabled = true;
+                renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+                container.appendChild(renderer.domElement);
+
+                // Обработка потери и восстановления WebGL-контекста
+                renderer.domElement.addEventListener('webglcontextlost', (e) => {
+                    e.preventDefault();
+                    state.contextLost = true;
+                    if (state.animFrameId) cancelAnimationFrame(state.animFrameId);
+                    showToast('WebGL-контекст временно потерян. Восстанавливаем...');
+                }, false);
+
+                renderer.domElement.addEventListener('webglcontextrestored', () => {
+                    state.contextLost = false;
+                    renderer.setSize(window.innerWidth, window.innerHeight);
+                    renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+                    showToast('Графический контекст восстановлен');
+                    animate();
+                }, false);
+
+                controls = new THREE.OrbitControls(camera, renderer.domElement);
+                controls.enableDamping = true;
+                controls.dampingFactor = 0.06;
+                controls.minDistance = 1.3;
+                controls.maxDistance = 6.5;
+                controls.maxPolarAngle = Math.PI * 0.52;
+                controls.target.set(DEFAULT_TARGET_POS.x, DEFAULT_TARGET_POS.y, DEFAULT_TARGET_POS.z);
+
+                cordycepsCaps = [];
+                grassBlades = [];
+
+                setupLighting();
+                buildDiorama();
+                setupSporeParticles();
+                setupSonarEffect();
+                setupInteraction();
+
+                window.removeEventListener('resize', onWindowResize);
+                window.addEventListener('resize', onWindowResize);
+
+                if (state.animFrameId) cancelAnimationFrame(state.animFrameId);
+                animate();
+            } catch (err) {
+                console.error(err);
+                showErrorOverlay('Не удалось загрузить 3D-сцену. Проверьте подключение к интернету и попробуйте снова.');
+            }
+        }
+
+        /**
+         * Освещение сцены: холодный рассеянный свет + теплый луч фонарика
+         */
+        function setupLighting() {
+            const hemiLight = new THREE.HemisphereLight(0x8fa89b, 0x1d241c, 0.78);
+            scene.add(hemiLight);
+
+            const dirLight = new THREE.DirectionalLight(0xa3c4bc, 0.85);
+            dirLight.position.set(-3, 5, 2);
+            dirLight.castShadow = true;
+            dirLight.shadow.mapSize.width = 1024;
+            dirLight.shadow.mapSize.height = 1024;
+            scene.add(dirLight);
+
+            flashlight = new THREE.SpotLight(0xffe6b3, state.flashlightOn ? 2.6 : 0, 12, Math.PI / 5.5, 0.45, 1.2);
+            flashlight.visible = state.flashlightOn;
+            flashlight.position.set(2.2, 2.6, 2.5);
+            flashlight.castShadow = true;
+            flashlightTarget = new THREE.Object3D();
+            flashlightTarget.position.set(0, 0.75, 0);
+            scene.add(flashlightTarget);
+            flashlight.target = flashlightTarget;
+            scene.add(flashlight);
+        }
+
+        /**
+         * Построение детализированной 3D-диорамы
+         */
+        function buildDiorama() {
+            dioramaGroup = new THREE.Group();
+            scene.add(dioramaGroup);
+
+            const concreteTex = createConcreteMossTexture();
+            const wallTex = createFireflyWallTexture();
+            const woodTex = createWoodTexture();
+            const medallionTex = createMedallionTexture();
+
+            // 1. Постамент — разрушенный бетонный блок
+            const baseGeo = new THREE.CylinderGeometry(1.45, 1.55, 0.28, 32);
+            const baseMat = new THREE.MeshStandardMaterial({
+                map: concreteTex,
+                roughness: 0.92,
+                metalness: 0.05
+            });
+            const baseMesh = new THREE.Mesh(baseGeo, baseMat);
+            baseMesh.position.y = 0.14;
+            baseMesh.receiveShadow = true;
+            baseMesh.castShadow = true;
+            dioramaGroup.add(baseMesh);
+
+            // 2. Обломок кирпичной стены с символом и надписью «Look for the Light»
+            const wallGeo = new THREE.BoxGeometry(1.55, 1.55, 0.24);
+            const wallMat = new THREE.MeshStandardMaterial({
+                map: wallTex,
+                roughness: 0.88
+            });
+            const wallMesh = new THREE.Mesh(wallGeo, wallMat);
+            wallMesh.position.set(-0.22, 0.98, -0.42);
+            wallMesh.rotation.y = 0.18;
+            wallMesh.castShadow = true;
+            wallMesh.receiveShadow = true;
+            dioramaGroup.add(wallMesh);
+
+            // Арматура
+            const rebarMat = new THREE.MeshStandardMaterial({ color: 0x4a2e1b, roughness: 0.7, metalness: 0.6 });
+            for (let i = 0; i < 4; i++) {
+                const rebar = new THREE.Mesh(new THREE.CylinderGeometry(0.014, 0.014, 0.45, 8), rebarMat);
+                rebar.position.set(-0.85 + i * 0.15, 1.72, -0.35 + (i % 2) * 0.08);
+                rebar.rotation.z = (Math.random() - 0.5) * 0.4;
+                rebar.rotation.x = (Math.random() - 0.5) * 0.3;
+                dioramaGroup.add(rebar);
+            }
+
+            // 3. Колонии биолюминесцентных грибов Кордицепса
+            const cordycepsPositions = [
+                { x: -0.78, y: 0.32, z: -0.15, scale: 1.1 },
+                { x: -0.65, y: 0.45, z: -0.25, scale: 0.85 },
+                { x: -0.82, y: 0.62, z: -0.22, scale: 0.7 },
+                { x: 0.48, y: 0.30, z: -0.35, scale: 0.95 },
+                { x: 0.58, y: 0.28, z: -0.20, scale: 0.65 },
+                { x: -0.45, y: 1.25, z: -0.28, scale: 0.6 }
+            ];
+
+            cordycepsPositions.forEach((pos, idx) => {
+                const cluster = createCordycepsCluster(pos.scale, idx);
+                cluster.position.set(pos.x, pos.y, pos.z);
+                dioramaGroup.add(cluster);
+            });
+
+            // 4. Акустическая гитара
+            guitarGroup = createAcousticGuitar(woodTex);
+            guitarGroup.position.set(0.28, 0.28, -0.12);
+            guitarGroup.rotation.set(-0.22, -0.28, -0.14);
+            dioramaGroup.add(guitarGroup);
+
+            // 5. Интерактивный парящий жетон «Светлячков»
+            pendantGroup = createFireflyPendant(medallionTex);
+            pendantGroup.position.set(0.62, 1.38, 0.28);
+            dioramaGroup.add(pendantGroup);
+
+            // 6. Поросль высокой травы и листьев
+            const grassMat = new THREE.MeshStandardMaterial({
+                color: 0x3b5928,
+                roughness: 0.8,
+                side: THREE.DoubleSide
+            });
+            const bladeGeo = new THREE.PlaneGeometry(0.045, 0.36, 1, 3);
+            bladeGeo.translate(0, 0.18, 0);
+
+            for (let i = 0; i < 95; i++) {
+                const angle = Math.random() * Math.PI * 2;
+                const radius = 0.25 + Math.random() * 1.1;
+                const gx = Math.cos(angle) * radius;
+                const gz = Math.sin(angle) * radius;
+                if (gz < -0.25 && gz > -0.58 && gx > -0.95 && gx < 0.55) continue;
+
+                const blade = new THREE.Mesh(bladeGeo, grassMat);
+                blade.position.set(gx, 0.27, gz);
+                blade.rotation.y = Math.random() * Math.PI;
+                blade.rotation.x = (Math.random() - 0.5) * 0.35;
+                const s = 0.6 + Math.random() * 0.9;
+                blade.scale.set(s, s, s);
+                dioramaGroup.add(blade);
+                grassBlades.push({
+                    mesh: blade,
+                    phase: Math.random() * Math.PI * 2,
+                    baseRotZ: (Math.random() - 0.5) * 0.25
+                });
+            }
+        }
+
+        function createCordycepsCluster(scale, seed) {
+            const group = new THREE.Group();
+            const stalkMat = new THREE.MeshStandardMaterial({ color: 0x8c7b65, roughness: 0.9 });
+            const capMat = new THREE.MeshStandardMaterial({
+                color: 0xd97724,
+                emissive: 0xff6b00,
+                emissiveIntensity: 0.55,
+                roughness: 0.5
+            });
+
+            const count = 4 + (seed % 3);
+            for (let i = 0; i < count; i++) {
+                const h = (0.14 + Math.random() * 0.16) * scale;
+                const r = (0.045 + Math.random() * 0.045) * scale;
+
+                const stalk = new THREE.Mesh(new THREE.CylinderGeometry(r * 0.28, r * 0.42, h, 8), stalkMat);
+                stalk.position.set((Math.random() - 0.5) * 0.12, h * 0.5, (Math.random() - 0.5) * 0.12);
+                stalk.rotation.z = (Math.random() - 0.5) * 0.45;
+                stalk.rotation.x = (Math.random() - 0.5) * 0.45;
+
+                const capGeo = new THREE.SphereGeometry(r, 12, 8, 0, Math.PI * 2, 0, Math.PI * 0.55);
+                const cap = new THREE.Mesh(capGeo, capMat.clone());
+                cap.position.y = h * 0.5;
+                cap.scale.set(1.25, 0.55, 1.1);
+                stalk.add(cap);
+
+                group.add(stalk);
+                cordycepsCaps.push({
+                    material: cap.material,
+                    phase: seed + i * 1.1
+                });
+            }
+            return group;
+        }
+
+        function createAcousticGuitar(woodTex) {
+            const guitar = new THREE.Group();
+            const bodyMat = new THREE.MeshStandardMaterial({
+                map: woodTex,
+                roughness: 0.55,
+                metalness: 0.08
+            });
+            const darkWoodMat = new THREE.MeshStandardMaterial({ color: 0x26150b, roughness: 0.7 });
+
+            const lowerBout = new THREE.Mesh(new THREE.CylinderGeometry(0.24, 0.24, 0.11, 24), bodyMat);
+            lowerBout.rotation.x = Math.PI / 2;
+            lowerBout.position.y = 0.24;
+            lowerBout.castShadow = true;
+
+            const upperBout = new THREE.Mesh(new THREE.CylinderGeometry(0.18, 0.18, 0.11, 24), bodyMat);
+            upperBout.rotation.x = Math.PI / 2;
+            upperBout.position.y = 0.48;
+            upperBout.castShadow = true;
+
+            const hole = new THREE.Mesh(new THREE.CircleGeometry(0.065, 20), darkWoodMat);
+            hole.position.set(0, 0.42, 0.056);
+
+            const neck = new THREE.Mesh(new THREE.BoxGeometry(0.055, 0.55, 0.03), darkWoodMat);
+            neck.position.set(0, 0.85, 0.02);
+            neck.castShadow = true;
+
+            const head = new THREE.Mesh(new THREE.BoxGeometry(0.075, 0.14, 0.028), bodyMat);
+            head.position.set(0, 1.16, 0.015);
+
+            guitar.add(lowerBout, upperBout, hole, neck, head);
+            return guitar;
+        }
+
+        function createFireflyPendant(medallionTex) {
+            const group = new THREE.Group();
+
+            const rimMat = new THREE.MeshStandardMaterial({
+                color: 0xd4af37,
+                emissive: 0x7a5912,
+                emissiveIntensity: 0.45,
+                metalness: 0.82,
+                roughness: 0.28
+            });
+            const faceMat = new THREE.MeshStandardMaterial({
+                map: medallionTex,
+                metalness: 0.65,
+                roughness: 0.35
+            });
+
+            const disc = new THREE.Mesh(new THREE.CylinderGeometry(0.14, 0.14, 0.018, 28), rimMat);
+            disc.rotation.x = Math.PI / 2;
+            disc.castShadow = true;
+
+            const frontFace = new THREE.Mesh(new THREE.CircleGeometry(0.134, 28), faceMat);
+            frontFace.position.z = 0.01;
+
+            const backFace = new THREE.Mesh(new THREE.CircleGeometry(0.134, 28), faceMat);
+            backFace.rotation.y = Math.PI;
+            backFace.position.z = -0.01;
+
+            const ring = new THREE.Mesh(new THREE.TorusGeometry(0.028, 0.006, 8, 16), rimMat);
+            ring.position.y = 0.155;
+
+            const glowLight = new THREE.PointLight(0xffcf66, 0.85, 1.6);
+            group.add(disc, frontFace, backFace, ring, glowLight);
+
+            return group;
+        }
+
+        function setupSporeParticles() {
+            const count = 420;
+            const positions = new Float32Array(count * 3);
+            sporeVelocities = [];
+
+            for (let i = 0; i < count; i++) {
+                positions[i * 3] = (Math.random() - 0.5) * 3.4;
+                positions[i * 3 + 1] = 0.15 + Math.random() * 2.5;
+                positions[i * 3 + 2] = (Math.random() - 0.5) * 3.4;
+
+                sporeVelocities.push({
+                    vx: (Math.random() - 0.5) * 0.004,
+                    vy: 0.0015 + Math.random() * 0.004,
+                    vz: (Math.random() - 0.5) * 0.004,
+                    phase: Math.random() * Math.PI * 2
+                });
+            }
+
+            const geo = new THREE.BufferGeometry();
+            geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+
+            const mat = new THREE.PointsMaterial({
+                size: state.sporeStorm ? 0.085 : 0.055,
+                map: createSporeTexture(),
+                transparent: true,
+                opacity: 0.85,
+                depthWrite: false,
+                blending: THREE.AdditiveBlending
+            });
+
+            sporeSystem = new THREE.Points(geo, mat);
+            scene.add(sporeSystem);
+        }
+
+        function setupSonarEffect() {
+            const ringGeo = new THREE.RingGeometry(0.05, 0.12, 48);
+            ringGeo.rotateX(-Math.PI / 2);
+            const ringMat = new THREE.MeshBasicMaterial({
+                color: 0xffffff,
+                transparent: true,
+                opacity: 0.0,
+                side: THREE.DoubleSide
+            });
+            sonarRingMesh = new THREE.Mesh(ringGeo, ringMat);
+            sonarRingMesh.position.y = 0.29;
+            scene.add(sonarRingMesh);
+        }
+
+        /**
+         * Настройка кнопок и интерактивности (привязывается единожды)
+         */
+        function setupInteraction() {
+            raycaster = new THREE.Raycaster();
+            pointer = new THREE.Vector2();
+
+            renderer.domElement.addEventListener('pointerdown', (event) => {
+                if (!pendantGroup || !camera) return;
+                const rect = renderer.domElement.getBoundingClientRect();
+                pointer.x = ((event.clientX - rect.left) / rect.width) * 2 - 1;
+                pointer.y = -((event.clientY - rect.top) / rect.height) * 2 + 1;
+                raycaster.setFromCamera(pointer, camera);
+
+                const intersects = raycaster.intersectObjects(pendantGroup.children, true);
+                if (intersects.length > 0) {
+                    state.pendantSpinBoost = 14.0;
+                    triggerSonarPulse();
+                    playChimeSound();
+                    showToast('«Ищи свет» — Жетон Светлячков активирован');
+                }
+            });
+
+            if (interactionBound) return;
+            interactionBound = true;
+
+            document.getElementById('btn-retry-init').addEventListener('click', () => {
+                init();
+            });
+
+            const btnListen = document.getElementById('btn-listen');
+            btnListen.addEventListener('click', () => {
+                state.listenMode = !state.listenMode;
+                document.body.classList.toggle('listen-mode-active', state.listenMode);
+                btnListen.classList.toggle('listen-active', state.listenMode);
+
+                if (state.listenMode) {
+                    triggerSonarPulse();
+                    playSonarSound();
+                    showToast('Режим слуха: эхолокация угроз и спор');
+                } else {
+                    showToast('Режим слуха отключен');
+                }
+            });
+
+            const btnFlashlight = document.getElementById('btn-flashlight');
+            btnFlashlight.addEventListener('click', () => {
+                state.flashlightOn = !state.flashlightOn;
+                if (flashlight) flashlight.visible = state.flashlightOn;
+                btnFlashlight.classList.toggle('active', state.flashlightOn);
+                showToast(state.flashlightOn ? 'Фонарик включен' : 'Фонарик выключен');
+            });
+
+            const btnSpores = document.getElementById('btn-spores');
+            btnSpores.addEventListener('click', () => {
+                state.sporeStorm = !state.sporeStorm;
+                btnSpores.classList.toggle('active', state.sporeStorm);
+                if (sporeSystem && sporeSystem.material) {
+                    sporeSystem.material.size = state.sporeStorm ? 0.085 : 0.055;
+                }
+                showToast(state.sporeStorm ? 'Внимание: высокая концентрация спор!' : 'Уровень спор в норме');
+            });
+
+            const btnResetCam = document.getElementById('btn-reset-cam');
+            btnResetCam.addEventListener('click', () => {
+                if (!camera || !controls) return;
+                camera.position.set(DEFAULT_CAMERA_POS.x, DEFAULT_CAMERA_POS.y, DEFAULT_CAMERA_POS.z);
+                controls.target.set(DEFAULT_TARGET_POS.x, DEFAULT_TARGET_POS.y, DEFAULT_TARGET_POS.z);
+                controls.update();
+                showToast('Ракурс камеры сброшен');
+            });
+
+            const btnAudio = document.getElementById('btn-audio');
+            btnAudio.addEventListener('click', async () => {
+                if (!state.audioEnabled) {
+                    const ok = await enableAmbientAudio();
+                    if (ok) {
+                        state.audioEnabled = true;
+                        btnAudio.classList.add('active');
+                        document.getElementById('icon-audio-off').classList.add('hidden');
+                        document.getElementById('icon-audio-on').classList.remove('hidden');
+                        showToast('Звук окружения включен');
+                    }
+                } else {
+                    disableAmbientAudio();
+                    state.audioEnabled = false;
+                    btnAudio.classList.remove('active');
+                    document.getElementById('icon-audio-off').classList.remove('hidden');
+                    document.getElementById('icon-audio-on').classList.add('hidden');
+                    showToast('Звук выключен');
+                }
+            });
+
+            document.getElementById('btn-ar').addEventListener('click', toggleARMode);
+
+            document.addEventListener('visibilitychange', () => {
+                if (document.hidden && state.arCameraActive) {
+                    stopARCameraStream(true);
+                }
+            });
+        }
+
+        /**
+         * Встроенный синтезатор звука на Web Audio API
+         */
+        async function enableAmbientAudio() {
+            try {
+                const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+                if (!AudioContextClass) {
+                    showToast('Web Audio не поддерживается браузером');
+                    return false;
+                }
+                if (!audioCtx) {
+                    audioCtx = new AudioContextClass();
+                    const filter = audioCtx.createBiquadFilter();
+                    filter.type = 'lowpass';
+                    filter.frequency.value = 190;
+
+                    droneGain = audioCtx.createGain();
+                    droneGain.gain.value = 0.045;
+
+                    droneOsc1 = audioCtx.createOscillator();
+                    droneOsc1.type = 'sawtooth';
+                    droneOsc1.frequency.value = 73.42; // D2
+
+                    droneOsc2 = audioCtx.createOscillator();
+                    droneOsc2.type = 'triangle';
+                    droneOsc2.frequency.value = 110.0; // A2
+
+                    droneOsc1.connect(filter);
+                    droneOsc2.connect(filter);
+                    filter.connect(droneGain);
+                    droneGain.connect(audioCtx.destination);
+
+                    droneOsc1.start();
+                    droneOsc2.start();
+                } else if (audioCtx.state === 'suspended') {
+                    await audioCtx.resume();
+                }
+                if (droneGain && audioCtx) {
+                    droneGain.gain.setTargetAtTime(0.045, audioCtx.currentTime, 0.15);
+                }
+                return true;
+            } catch (err) {
+                console.warn(err);
+                showToast('Не удалось запустить звук');
+                return false;
+            }
+        }
+
+        function disableAmbientAudio() {
+            if (droneGain && audioCtx) {
+                droneGain.gain.setTargetAtTime(0.0001, audioCtx.currentTime, 0.1);
+            }
+        }
+
+        function playTonePulse(freq, duration = 0.45, gainPeak = 0.12) {
+            if (!state.audioEnabled || !audioCtx) return;
+            try {
+                const now = audioCtx.currentTime;
+                const osc = audioCtx.createOscillator();
+                const gain = audioCtx.createGain();
+                osc.type = 'sine';
+                osc.frequency.setValueAtTime(freq, now);
+                osc.frequency.exponentialRampToValueAtTime(Math.max(35, freq * 0.5), now + duration);
+
+                gain.gain.setValueAtTime(0.001, now);
+                gain.gain.linearRampToValueAtTime(gainPeak, now + 0.02);
+                gain.gain.exponentialRampToValueAtTime(0.0008, now + duration);
+
+                osc.connect(gain);
+                gain.connect(audioCtx.destination);
+                osc.start(now);
+                osc.stop(now + duration + 0.02);
+            } catch (e) {
+                // Игнорируем ошибку при фоновом ограничении звука
+            }
+        }
+
+        function playSonarSound() {
+            playTonePulse(110, 0.75, 0.16);
+        }
+
+        function playChimeSound() {
+            playTonePulse(440, 0.35, 0.09);
+        }
+
+        function triggerSonarPulse() {
+            if (!sonarRingMesh) return;
+            state.sonarActive = true;
+            state.sonarWaveRadius = 0.1;
+            sonarRingMesh.scale.set(1, 1, 1);
+            sonarRingMesh.material.opacity = 0.9;
+        }
+
+        function stopARCameraStream(silent = false) {
+            const videoEl = document.getElementById('ar-camera-feed');
+            const btnAr = document.getElementById('btn-ar');
+            const labelAr = document.getElementById('btn-ar-label');
+            const statusText = document.getElementById('status-text');
+
+            if (arStream) {
+                arStream.getTracks().forEach((track) => track.stop());
+                arStream = null;
+            }
+            if (videoEl) {
+                videoEl.srcObject = null;
+                videoEl.style.display = 'none';
+            }
+            if (scene && !state.arCameraActive) {
+                scene.fog = new THREE.FogExp2(0x0d120e, 0.085);
+            }
+            if (scene && state.arCameraActive) {
+                scene.fog = new THREE.FogExp2(0x0d120e, 0.085);
+            }
+            document.getElementById('vignette').style.opacity = '1';
+            state.arCameraActive = false;
+            btnAr.classList.remove('active');
+            labelAr.textContent = 'AR Камера';
+            statusText.textContent = '3D Студия';
+
+            if (!silent) {
+                showToast('AR-камера выключена, возврат в 3D-режим');
+            }
+        }
+
+        /**
+         * Безопасный запуск/остановка AR-камеры (требует HTTPS или localhost)
+         */
+        async function toggleARMode() {
+            if (state.arCameraActive) {
+                stopARCameraStream(false);
+                return;
+            }
+
+            const isLocalhost = ['localhost', '127.0.0.1', '[::1]'].includes(window.location.hostname);
+            if (!window.isSecureContext && !isLocalhost) {
+                showToast('AR Камера работает только по HTTPS или на localhost');
+                return;
+            }
+
+            if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+                showToast('Ваш браузер не поддерживает доступ к камере');
+                return;
+            }
+
+            const btnAr = document.getElementById('btn-ar');
+            const labelAr = document.getElementById('btn-ar-label');
+            const statusText = document.getElementById('status-text');
+            const videoEl = document.getElementById('ar-camera-feed');
+
+            try {
+                showToast('Запрашиваем доступ к камере...');
+                let stream = null;
+                try {
+                    stream = await navigator.mediaDevices.getUserMedia({
+                        video: { facingMode: { ideal: 'environment' } },
+                        audio: false
+                    });
+                } catch (envErr) {
+                    stream = await navigator.mediaDevices.getUserMedia({
+                        video: true,
+                        audio: false
+                    });
+                }
+
+                arStream = stream;
+                videoEl.srcObject = arStream;
+                videoEl.style.display = 'block';
+                await videoEl.play().catch(() => {});
+
+                if (scene) scene.fog = null;
+                document.getElementById('vignette').style.opacity = '0.32';
+
+                state.arCameraActive = true;
+                btnAr.classList.add('active');
+                labelAr.textContent = 'Выйти из AR';
+                statusText.textContent = 'AR Камера активна';
+                showToast('AR-режим включён: наведите камеру на поверхность');
+            } catch (err) {
+                stopARCameraStream(true);
+                if (err && (err.name === 'NotAllowedError' || err.name === 'PermissionDeniedError')) {
+                    showToast('Доступ к камере отклонён. Разрешите камеру в настройках браузера');
+                } else if (err && (err.name === 'NotFoundError' || err.name === 'DevicesNotFoundError')) {
+                    showToast('Камера не найдена на устройстве');
+                } else if (err && (err.name === 'NotReadableError' || err.name === 'TrackStartError')) {
+                    showToast('Камера занята другим приложением');
+                } else {
+                    showToast('Не удалось запустить AR-камеру');
+                }
+            }
+        }
+
+        function onWindowResize() {
+            if (!camera || !renderer) return;
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+            renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, 2));
+        }
+
+        /**
+         * Главный цикл анимации
+         */
+        function animate() {
+            if (state.contextLost) return;
+            state.animFrameId = requestAnimationFrame(animate);
+
+            const elapsed = clock ? clock.getElapsedTime() : 0;
+
+            if (pendantGroup) {
+                pendantGroup.position.y = 1.38 + Math.sin(elapsed * 2.1) * 0.055;
+                pendantGroup.rotation.y += 0.015 + state.pendantSpinBoost * 0.05;
+                if (state.pendantSpinBoost > 0) {
+                    state.pendantSpinBoost = Math.max(0, state.pendantSpinBoost - 0.18);
+                }
+            }
+
+            if (guitarGroup) {
+                guitarGroup.rotation.z = -0.14 + Math.sin(elapsed * 1.15) * 0.015;
+            }
+
+            cordycepsCaps.forEach((cap) => {
+                const baseIntensity = state.listenMode ? 1.4 : 0.55;
+                cap.material.emissiveIntensity = baseIntensity + Math.sin(elapsed * 2.5 + cap.phase) * 0.28;
+            });
+
+            grassBlades.forEach((item) => {
+                item.mesh.rotation.z = item.baseRotZ + Math.sin(elapsed * 1.8 + item.phase) * 0.08;
+            });
+
+            if (flashlight && state.flashlightOn) {
+                const flicker = Math.random() > 0.96 ? 1.7 : 2.6 + Math.sin(elapsed * 7) * 0.12;
+                flashlight.intensity = flicker;
+            }
+
+            if (sporeSystem) {
+                const positions = sporeSystem.geometry.attributes.position.array;
+                const speedMult = state.sporeStorm ? 3.2 : 1.0;
+
+                for (let i = 0; i < sporeVelocities.length; i++) {
+                    const vel = sporeVelocities[i];
+                    positions[i * 3] += (vel.vx + Math.sin(elapsed + vel.phase) * 0.002) * speedMult;
+                    positions[i * 3 + 1] += vel.vy * speedMult;
+                    positions[i * 3 + 2] += (vel.vz + Math.cos(elapsed + vel.phase) * 0.002) * speedMult;
+
+                    if (positions[i * 3 + 1] > 2.65) {
+                        positions[i * 3 + 1] = 0.2;
+                        positions[i * 3] = (Math.random() - 0.5) * 3.0;
+                        positions[i * 3 + 2] = (Math.random() - 0.5) * 3.0;
+                    }
+                }
+                sporeSystem.geometry.attributes.position.needsUpdate = true;
+            }
+
+            if (state.sonarActive && sonarRingMesh) {
+                state.sonarWaveRadius += 0.14;
+                const s = 1 + state.sonarWaveRadius * 8;
+                sonarRingMesh.scale.set(s, s, s);
+                sonarRingMesh.material.opacity = Math.max(0, 0.85 - state.sonarWaveRadius * 0.35);
+                if (sonarRingMesh.material.opacity <= 0.01) {
+                    if (state.listenMode) {
+                        state.sonarWaveRadius = 0.1;
+                        sonarRingMesh.material.opacity = 0.75;
+                    } else {
+                        state.sonarActive = false;
+                    }
+                }
+            }
+
+            if (controls) controls.update();
+            if (renderer && scene && camera) {
+                renderer.render(scene, camera);
+            }
+        }
+
+        init();
+    </script>
+</body>
+</html>
